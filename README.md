@@ -115,6 +115,20 @@ Key settings: `visible`, `layer`, `hudName`, `x`, `y`, `size`, `opacity`,
 center name shown in assembled mode (default `Oma_HUD`, max 16 characters);
 set it from the bar popup or with `oma-hud-settings set hudName "MY HUD"`.
 
+## Removal
+
+```bash
+omarchy plugin remove bjorn.oma-hud
+rm -f ~/.local/bin/oma-hud-settings ~/.local/bin/oma-hud-agent
+# if you installed the OpenCode bridge
+rm -f ~/.config/opencode/plugins/oma-hud-agent.js
+```
+
+Your settings in `~/.config/omarchy/oma-hud/` and agent state in
+`~/.local/state/omarchy/oma-hud/` are left in place; delete those folders too if
+you want a completely clean uninstall. If you also use the bar panel, remove
+[Oma_HUD-control](https://github.com/bjorksander-netizen/Oma_HUD-control).
+
 ## Agent integration
 
 The HUD reads `~/.local/state/omarchy/oma-hud/agent.json`. Write it with the CLI:

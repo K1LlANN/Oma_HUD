@@ -2,8 +2,9 @@
   "schemaVersion": 1,
   "id": "bjorn.oma-hud",
   "name": "Oma_HUD",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "bjorn",
+  "license": "MIT",
   "description": "Floating Oma_HUD companion: theme-aware animated HUD with system stats, audio waveform, media/battery/agent notices and per-monitor position",
   "kinds": [
     "overlay"

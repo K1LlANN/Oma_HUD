@@ -38,9 +38,11 @@ audio, media playback, battery, and AI agent activity.
 - **Battery & power**: top-right battery + mic/cam badges, low-battery reminder
   card (below 20 %, repeats every 5 minutes), and a bottom-right power-profile
   icon (power-saver / balanced / performance; assembled mode).
-- **Connectivity, system events & opening greeting**: online/offline notice,
+- **Connectivity, system events & opening greeting**: online/offline notice
+  (local route state by default; external reachability probes are opt-in),
   volume/brightness/mic/cam/notification/screenshot pulses, boot/welcome
-  overlay with weather, battery and agent summary, and update badge.
+  overlay with battery and agent summary (weather lookup is opt-in), and
+  update badge.
 - **Profiles & accessibility**: bar presets (Compact / Normal / Show-off),
   glow intensity, sound effects with volume, and reduce motion (also follows
   Omarchy's own reduce-motion setting).
@@ -111,9 +113,24 @@ only writes through `oma-hud-settings` so updates stay atomic.
 Key settings: `visible`, `layer`, `hudName`, `x`, `y`, `size`, `opacity`,
 `allWorkspaces`, `agentEffects`, `showStats`, `showStatText`, `centerOnEmpty`, `autoAssemble`,
 `themeAware`, `soundEnabled`, `soundVolume`, `hoverDelayMs`, `assembled`,
-`profile`, `glowIntensity`, `reduceMotion`, `positions`. `hudName` is the
+`profile`, `glowIntensity`, `reduceMotion`, `onlineCheck`, `weatherLookup`,
+`positions`. `hudName` is the
 center name shown in assembled mode (default `Oma_HUD`, max 16 characters);
 set it from the bar popup or with `oma-hud-settings set hudName "MY HUD"`.
+
+### Privacy & network access
+
+- By default the connectivity watcher only reads the local default-route state
+  from `/proc/net/route` and sends no network traffic. Set `onlineCheck` to
+  `true` (or enable **External internet check** in the bar panel) to opt in to
+  periodic TCP probes to Cloudflare/Google endpoints.
+- Weather in the opening greeting is off by default. Set `weatherLookup` to
+  `true` (or enable **Weather lookup** in the bar panel) if you want the
+  configured weather location sent to `wttr.in`.
+- Agent and session state live in `~/.local/state/omarchy/oma-hud/`, created
+  as a private `0700` directory owned by you; state files are written
+  exclusively with mode `0600`. The agent `error` field stores only a fixed
+  failure marker, never raw provider or execution error text.
 
 ## Removal
 
@@ -145,6 +162,8 @@ oma-hud-agent token 1234
 
 Or install the OpenCode bridge (`./install.sh --opencode`) to track busy
 sessions, tool steps, permission prompts, errors and token usage automatically.
+`oma-hud-agent error [message]` records only that a failure happened; the
+message text itself is not written to disk.
 
 ## Credits
 

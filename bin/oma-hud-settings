@@ -21,7 +21,9 @@ CFG="$CONFIG_HOME/omarchy/oma-hud/settings.json"
 LOCK_DIR="$STATE_HOME/omarchy/oma-hud"
 LOCK="$LOCK_DIR/settings.lock"
 
-mkdir -p "$(dirname "$CFG")" "$LOCK_DIR"
+mkdir -p "$(dirname "$CFG")" "$STATE_HOME/omarchy" 2>/dev/null || true
+mkdir -p -m 700 "$LOCK_DIR" 2>/dev/null || true
+[ -d "$LOCK_DIR" ] && chmod 700 "$LOCK_DIR" 2>/dev/null || true
 
 defaults() {
   cat <<'JSON'
@@ -47,6 +49,8 @@ defaults() {
   "profile": "normal",
   "glowIntensity": 1.0,
   "reduceMotion": false,
+  "onlineCheck": false,
+  "weatherLookup": false,
   "positions": {}
 }
 JSON

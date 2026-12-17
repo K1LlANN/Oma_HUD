@@ -8,7 +8,8 @@
 #   oma-hud-agent test [seconds]    busy for N seconds (default 5), then idle
 #   oma-hud-agent tasks <n>         queued/pending task count
 #   oma-hud-agent approval on|off   waiting for user approval
-#   oma-hud-agent error [message]   error message ("clear" or empty clears it)
+#   oma-hud-agent error [message]   set a failure marker ("clear"/empty clears it;
+#                                   the message text itself is never stored)
 #   oma-hud-agent token <n>         token usage counter (alias: tokens)
 #   oma-hud-agent json              print the state object
 #   oma-hud-agent path              print the state file path
@@ -19,12 +20,16 @@
 #     "error": "", "started": 1765900000, "updated": 1765900005, "tokens": 0 }
 #
 # The Oma_HUD companion reads "busy", "sessions", "tasks", "approval",
-# "error", "started" and "tokens" (missing file = idle). The OpenCode plugin
-# ~/.config/opencode/plugins/oma-hud-agent.js writes the same file for the
-# sessions it tracks; both take the same flock (agent.lock) and land the write
-# through tmp+mv, so parallel CLI calls and a running OpenCode cannot corrupt it
-# or clobber each other in the middle of a write.
+# "error", "started" and "tokens" (missing file = idle). "error" is only a
+# fixed marker ("error" or ""); raw caller/provider text is never persisted.
+# The state directory is kept private (0700, owned by the current user) and the
+# lock/temp/state files are created exclusively with mode 0600. The OpenCode
+# plugin ~/.config/opencode/plugins/oma-hud-agent.js writes the same file for
+# the sessions it tracks; both take the same flock (agent.lock) and land the
+# write through tmp+mv, so parallel CLI calls and a running OpenCode cannot
+# corrupt it or clobber each other in the middle of a write.
 set -uo pipefail
+umask 077
 
 STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
 DIR="$STATE_HOME/omarchy/oma-hud"
@@ -42,7 +47,8 @@ usage: oma-hud-agent <command>
   test [seconds]       busy for N seconds (default 5), then idle
   tasks <n>            set the queued task count
   approval on|off      set waiting-for-approval state
-  error [message]      set an error message ("clear" or empty clears it)
+  error [message]      set a failure marker (text is not stored; "clear" or
+                       empty clears it)
   token <n>            set the token usage counter (alias: tokens)
   json                 print the state object
   path                 print the state file path
@@ -50,8 +56,20 @@ EOF
 }
 
 ensure_dir() {
-  [ -d "$DIR" ] || mkdir -p "$DIR" 2>/dev/null
-  [ -d "$DIR" ]
+  local owner mode
+  mkdir -p "$STATE_HOME" "$STATE_HOME/omarchy" 2>/dev/null || return 1
+  [ -L "$DIR" ] && return 1
+  if [ ! -e "$DIR" ]; then
+    mkdir -m 700 "$DIR" 2>/dev/null || return 1
+  fi
+  [ -d "$DIR" ] || return 1
+  owner="$(stat -c '%u' "$DIR" 2>/dev/null)" || return 1
+  [ "$owner" = "$(id -u)" ] || return 1
+  mode="$(stat -c '%a' "$DIR" 2>/dev/null)" || return 1
+  if [ "$mode" != "700" ]; then
+    chmod 700 "$DIR" 2>/dev/null || return 1
+  fi
+  [ "$(stat -c '%a' "$DIR" 2>/dev/null)" = "700" ]
 }
 
 is_uint() {
@@ -65,12 +83,18 @@ write_filter() {
   local filter="$1"
   shift
   ensure_dir || return 1
-  { exec 9>"$LOCK"; } 2>/dev/null || return 1
+  [ -L "$LOCK" ] && return 1
+  { exec 9>>"$LOCK"; } 2>/dev/null || return 1
+  if [ ! -f "$LOCK" ] || [ "$(stat -c '%u' "$LOCK" 2>/dev/null)" != "$(id -u)" ]; then
+    exec 9>&-
+    return 1
+  fi
+  chmod 600 "$LOCK" 2>/dev/null || { exec 9>&-; return 1; }
   if ! flock -w 2 9 2>/dev/null; then
     exec 9>&-
     return 1
   fi
-  local cur now out tmp rc=0
+  local cur now out tmp="" rc=0
   now="$(date +%s)"
   if [ -r "$FILE" ] && jq -e 'type == "object"' "$FILE" >/dev/null 2>&1; then
     cur="$(cat "$FILE" 2>/dev/null)"
@@ -85,19 +109,22 @@ write_filter() {
         sessions: ((.sessions // 0) | if type == \"number\" then (if . < 0 then 0 else floor end) else 0 end),
         tasks: ((.tasks // 0) | if type == \"number\" then (if . < 0 then 0 else floor end) else 0 end),
         approval: (.approval == true),
-        error: (if (.error | type) == \"string\" then .error[0:120] else \"\" end),
+        error: (if (.error | type) == \"string\" and (.error | length) > 0 then \"error\" else \"\" end),
         started: ((.started // 0) | if type == \"number\" then floor else 0 end),
         updated: .updated,
         tokens: ((.tokens // 0) | if type == \"number\" then (if . < 0 then 0 else floor end) else 0 end)
       }" 2>/dev/null)" || rc=1
   if [ "$rc" -eq 0 ] && [ -n "$out" ]; then
-    tmp="$FILE.tmp.$$.$RANDOM"
-    if printf '%s\n' "$out" >"$tmp" 2>/dev/null; then
+    tmp="$(mktemp "$DIR/.agent.json.tmp.XXXXXX" 2>/dev/null)" || tmp=""
+    if [ -n "$tmp" ] && printf '%s\n' "$out" >"$tmp" 2>/dev/null; then
+      chmod 600 "$tmp" 2>/dev/null || true
       mv -f "$tmp" "$FILE" 2>/dev/null || rc=1
     else
       rc=1
     fi
-    [ "$rc" -eq 0 ] || rm -f "$tmp" 2>/dev/null
+    if [ "$rc" -ne 0 ] && [ -n "$tmp" ]; then
+      rm -f "$tmp" 2>/dev/null
+    fi
   fi
   exec 9>&-
   return "$rc"
@@ -135,7 +162,7 @@ cmd_idle() {
 }
 
 cmd_clear() {
-  rm -f "$FILE".tmp.* 2>/dev/null
+  rm -f "$FILE".tmp.* "$DIR"/.agent.json.tmp.* 2>/dev/null
   cmd_idle
 }
 
@@ -182,9 +209,12 @@ cmd_approval() {
 
 cmd_error() {
   local msg="${1:-}"
-  if [ "$msg" = "clear" ]; then msg=""; fi
-  if [ "${#msg}" -gt 120 ]; then msg="${msg:0:120}"; fi
-  write_filter '.error = $msg' --arg msg "$msg"
+  if [ -z "$msg" ] || [ "$msg" = "clear" ]; then
+    write_filter '.error = ""'
+  else
+    # Never persist raw caller/provider error text; only a fixed marker.
+    write_filter '.error = "error"'
+  fi
 }
 
 cmd_token() {

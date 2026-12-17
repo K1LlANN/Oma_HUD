@@ -9,10 +9,10 @@
 //
 // "busy" is what the companion draws; "sessions" is how many sessions are busy
 // right now; "approval" is true while a permission prompt is pending; "error"
-// carries the last failure message; "started" is when the current busy run
-// began; "tokens" is the latest reported token usage when the event carries
-// it; "updated" is epoch seconds of the last write. A missing file means idle,
-// so there is nothing to clean up on exit.
+// is a fixed "error" marker (empty when clear), never raw error text; "started"
+// is when the current busy run began; "tokens" is the latest reported token
+// usage when the event carries it; "updated" is epoch seconds of the last
+// write. A missing file means idle, so there is nothing to clean up on exit.
 //
 // OpenCode v2 plugins default-export a definition with `id` and `setup(ctx)`
 // (or `effect`). Events arrive on ctx.event.subscribe() as
@@ -21,7 +21,10 @@
 //
 // Writes land through tmp + rename under the same flock file the `oma-hud-agent`
 // CLI takes (agent.lock), so CLI and plugin cannot interleave a half-written
-// file.
+// file. The state directory is kept private (0700, owned by this user) and the
+// temp/lock files are created exclusively with mode 0600. `error` is only a
+// fixed marker ("error" or "") — raw provider/execution error text is never
+// persisted.
 //
 // Nothing in here may throw or block the client: a missing, unwritable or
 // garbage state dir just means the file is not written this time.
@@ -38,38 +41,95 @@ function stateDir() {
   return path.join(base, "omarchy", "oma-hud")
 }
 
+// Create the state directory if needed, then verify it is a real directory
+// owned by us with no group/other permissions. Returns the path or null.
+function privateStateDir() {
+  const dir = stateDir()
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const uid = typeof process.getuid === "function" ? process.getuid() : null
+    const first = fs.lstatSync(dir)
+    if (!first.isDirectory() || uid === null || first.uid !== uid) return null
+    if ((first.mode & 0o077) !== 0) fs.chmodSync(dir, 0o700)
+    const verified = fs.lstatSync(dir)
+    if (!verified.isDirectory() || verified.uid !== uid || (verified.mode & 0o077) !== 0) return null
+    return dir
+  } catch {
+    return null
+  }
+}
+
+// Ensure the flock file is a regular file owned by us with mode 0600.
+function privateLockFile(lock) {
+  const uid = typeof process.getuid === "function" ? process.getuid() : null
+  try {
+    let st = fs.lstatSync(lock)
+    if (!st.isFile() || st.isSymbolicLink() || uid === null || st.uid !== uid) return false
+    if ((st.mode & 0o077) !== 0) fs.chmodSync(lock, 0o600)
+    st = fs.lstatSync(lock)
+    return st.isFile() && st.uid === uid && (st.mode & 0o077) === 0
+  } catch {
+    try {
+      const fd = fs.openSync(lock, "wx", 0o600)
+      try {
+        fs.fchmodSync(fd, 0o600)
+      } finally {
+        fs.closeSync(fd)
+      }
+      return true
+    } catch {
+      try {
+        const st = fs.lstatSync(lock)
+        return st.isFile() && st.uid === uid && (st.mode & 0o077) === 0
+      } catch {
+        return false
+      }
+    }
+  }
+}
+
 // Atomic write of the whole state. Never throws.
 function writeState(state) {
-  const dir = stateDir()
+  const dir = privateStateDir()
+  if (!dir) return
   const file = path.join(dir, "agent.json")
   const lock = path.join(dir, "agent.lock")
   const now = Math.floor(Date.now() / 1000)
   const busy = Boolean(state.busy)
+  const hasError = state.error === true || (typeof state.error === "string" && state.error.length > 0)
   const payload = `${JSON.stringify({
     busy,
     sessions: Math.max(0, Math.trunc(Number(state.sessions) || 0)),
     tasks: Math.max(0, Math.trunc(Number(state.tasks) || 0)),
     approval: Boolean(state.approval),
-    error: typeof state.error === "string" ? state.error.slice(0, 120) : "",
+    // Fixed marker only; never persist raw provider or execution error text.
+    error: hasError ? "error" : "",
     started: busy ? Math.max(0, Math.trunc(Number(state.started) || 0)) : 0,
     updated: now,
     tokens: Math.max(0, Math.trunc(Number(state.tokens) || 0)),
   })}\n`
   let tmp = null
   try {
-    fs.mkdirSync(dir, { recursive: true })
     tmp = path.join(dir, `.agent.json.${process.pid}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 8)}`)
-    fs.writeFileSync(tmp, payload, { mode: 0o644 })
+    const fd = fs.openSync(tmp, "wx", 0o600)
+    try {
+      fs.fchmodSync(fd, 0o600)
+      fs.writeFileSync(fd, payload)
+    } finally {
+      fs.closeSync(fd)
+    }
     // Same lock path as the CLI: `flock <lock> mv <tmp> <file>` makes the
     // critical section a single atomic rename across processes.
-    try {
-      const r = spawnSync("flock", ["-w", "1", lock, "mv", "-f", tmp, file], { stdio: "ignore", timeout: 1500 })
-      if (r && r.status === 0) {
-        tmp = null
-        return
+    if (privateLockFile(lock)) {
+      try {
+        const r = spawnSync("flock", ["-w", "1", lock, "mv", "-f", tmp, file], { stdio: "ignore", timeout: 1500 })
+        if (r && r.status === 0) {
+          tmp = null
+          return
+        }
+      } catch {
+        // no flock binary: fall through, rename alone is still atomic
       }
-    } catch {
-      // no flock binary: fall through, rename alone is still atomic
     }
     fs.renameSync(tmp, file)
     tmp = null
@@ -119,15 +179,10 @@ const FAIL_EVENTS = new Set([
   "session.error",
 ])
 
-function errorText(event) {
-  try {
-    const p = event?.data || {}
-    const e = p.error ?? p.reason ?? p.message ?? p.info?.error
-    const text = typeof e === "string" ? e : (e?.message || e?.data?.message || e?.name || "")
-    return String(text || "Execution failed").slice(0, 120)
-  } catch {
-    return "Execution failed"
-  }
+function errorText() {
+  // Only signal that a run failed; raw provider/execution error text must not
+  // be written to the shared state file.
+  return "error"
 }
 
 // Best-effort token extraction from message.updated / session.updated events.

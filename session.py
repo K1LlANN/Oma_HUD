@@ -21,8 +21,10 @@ ext-session-lock directly, so logind's LockedHint does not reflect it).
 import json
 import os
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 import dbus
@@ -65,15 +67,48 @@ def load_state():
         return None
 
 
-def save_state(state):
+def private_state_dir():
     try:
-        os.makedirs(STATE_DIR, exist_ok=True)
-        tmp = STATE_FILE + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(state, f, separators=(",", ":"))
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        st = os.lstat(STATE_DIR)
+        if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            return False
+        if st.st_uid != os.getuid():
+            return False
+        if st.st_mode & 0o077:
+            os.chmod(STATE_DIR, 0o700)
+            st = os.lstat(STATE_DIR)
+        return not (st.st_mode & 0o077)
+    except Exception:
+        return False
+
+
+def save_state(state):
+    tmp = ""
+    try:
+        if not private_state_dir():
+            return
+        fd, tmp = tempfile.mkstemp(prefix=".session.json.tmp.", dir=STATE_DIR)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(state, f, separators=(",", ":"))
+        except Exception:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+            raise
         os.replace(tmp, STATE_FILE)
+        tmp = ""
     except Exception:
         pass
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except Exception:
+                pass
 
 
 def session_locked():

@@ -45,6 +45,11 @@ Item {
   property string cfgProfile: "normal"
   property real cfgGlowIntensity: 1.0
   property bool cfgReduceMotion: false
+  // Opt-in network features (default off): connectivity uses the local route
+  // only unless onlineCheck is true; the opening summary only contacts
+  // wttr.in when weatherLookup is true.
+  property bool cfgOnlineCheck: false
+  property bool cfgWeatherLookup: false
   property var cfgPositions: ({})
   // Reduce motion follows the stored toggle OR Omarchy's own setting.
   readonly property bool effectiveReduceMotion: root.cfgReduceMotion || Commons.Style.reduceMotion
@@ -247,6 +252,7 @@ Item {
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) parsed = ({})
 
+    var prevOnlineCheck = root.cfgOnlineCheck
     root.cfgVisible = root.asBoolean(parsed.visible, true)
     root.cfgLayer = root.asLayer(parsed.layer)
     var rawName = (parsed.hudName === undefined || parsed.hudName === null) ? "" : String(parsed.hudName)
@@ -270,8 +276,11 @@ Item {
     root.cfgProfile = (parsed.profile === "compact" || parsed.profile === "showoff" || parsed.profile === "custom") ? parsed.profile : "normal"
     root.cfgGlowIntensity = root.clampValue(root.asNumber(parsed.glowIntensity, 1.0), 0.4, 1.6)
     root.cfgReduceMotion = root.asBoolean(parsed.reduceMotion, false)
+    root.cfgOnlineCheck = root.asBoolean(parsed.onlineCheck, false)
+    root.cfgWeatherLookup = root.asBoolean(parsed.weatherLookup, false)
     root.cfgPositions = (parsed.positions && typeof parsed.positions === "object" && !Array.isArray(parsed.positions)) ? parsed.positions : ({})
     root.settingsLoaded = true
+    if (prevOnlineCheck !== root.cfgOnlineCheck) root.restartOnlineWatcher()
     // Settings arrive asynchronously after Component.onCompleted, so the
     // remembered-position restore must be (re)armed here once they exist.
     Qt.callLater(root.restoreRememberedPosition)
@@ -703,14 +712,28 @@ Item {
     root.netDetected = on
   }
 
+  function restartOnlineWatcher() {
+    if (!onlineProc) return
+    if (!onlineProc.running) {
+      onlineProc.running = true
+      return
+    }
+    onlineProc.running = false
+    Qt.callLater(function() { onlineProc.running = true })
+  }
+
   Process {
     id: onlineProc
-    command: ["python3", root.onlineScript]
+    // Default local-only: no packets leave the machine unless the user opts
+    // into the external reachability check (`onlineCheck`).
+    command: ["python3", root.onlineScript, root.cfgOnlineCheck ? "--external" : "--local"]
     running: true
     stdout: SplitParser {
       onRead: function(line) { root.readOnlineLine(line) }
     }
   }
+
+  onCfgOnlineCheckChanged: if (root.settingsLoaded) root.restartOnlineWatcher()
 
   Timer {
     interval: 5000
@@ -898,10 +921,10 @@ Item {
     }
   }
 
-  // Opening summary line: weather · battery · agent (today.py).
+  // Opening summary line: optional weather · battery · agent (today.py).
   Process {
     id: todayProc
-    command: ["python3", root.todayScript]
+    command: ["python3", root.todayScript, root.cfgWeatherLookup ? "--weather" : "--local"]
     running: false
     stdout: StdioCollector {
       waitForEnd: true
@@ -1644,6 +1667,8 @@ Item {
         glowIntensity: root.cfgGlowIntensity,
         reduceMotion: root.effectiveReduceMotion,
         reduceMotionStored: root.cfgReduceMotion,
+        onlineCheck: root.cfgOnlineCheck,
+        weatherLookup: root.cfgWeatherLookup,
         omarchyReduceMotion: Commons.Style.reduceMotion,
         positions: root.cfgPositions,
         monitor: root.targetMonitor ? root.targetMonitor.name : "",

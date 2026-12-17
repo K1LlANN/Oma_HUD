@@ -5,9 +5,12 @@ Prints one uppercase line joined by " · " for the opening overlay, e.g.
 
   CIMAHI 22°C PARTLY CLOUDY · BATTERY 80% · AGENT BUSY
 
-Weather is omitted when offline/unavailable; battery is omitted on machines
-without one; agent state comes from ~/.local/state/omarchy/oma-hud/agent.json.
-Never raises to stdout; exits 0 even when everything is unavailable.
+Weather lookups are opt-in: only when invoked with `--weather` (the
+`weatherLookup` setting) does this read the configured location and send it to
+wttr.in. Without it the summary stays fully local (battery and agent state
+only). Battery is omitted on machines without one; agent state comes from
+~/.local/state/omarchy/oma-hud/agent.json. Never raises to stdout; exits 0 even
+when everything is unavailable.
 """
 import glob
 import json
@@ -140,12 +143,14 @@ def fetch_weather(result):
 
 
 def main():
+    weather_enabled = "--weather" in sys.argv[1:]
     result = {}
-    t = threading.Thread(target=fetch_weather, args=(result,), daemon=True)
-    t.start()
+    if weather_enabled:
+        t = threading.Thread(target=fetch_weather, args=(result,), daemon=True)
+        t.start()
+        # Give weather most of the budget while battery/agent are instant.
+        t.join(5.3)
     parts = []
-    # Give weather most of the budget while battery/agent are instant.
-    t.join(5.3)
     if result.get("weather"):
         parts.append(result["weather"])
     bat = battery_part()

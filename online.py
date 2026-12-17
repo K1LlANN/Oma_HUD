@@ -5,9 +5,10 @@ Prints `online 1` / `online 0` on stdout whenever the internet reachability
 state changes (also once at startup). The HUD reads this to dim its glow when
 the device has no internet connection.
 
-Checks a default IPv4 route in /proc/net/route first (instant offline when the
-link has no gateway), then makes short TCP connects to well-known public
-endpoints (Cloudflare HTTPS/DNS, Google DNS) with a 1.2 s timeout. Runs fully
+By default this only reads the local connectivity state: whether the kernel
+has a default IPv4 route in /proc/net/route. It sends no network traffic.
+Pass `--external` (the `onlineCheck` setting) to opt in to short TCP connects
+to public Cloudflare and Google endpoints with a 1.2 s timeout. Runs fully
 in-process: no external commands, no DNS lookups, negligible CPU.
 """
 import os
@@ -42,13 +43,15 @@ def has_default_route():
                     return True
         return False
     except Exception:
-        # If /proc is unreadable, let the TCP probes decide.
-        return True
+        # If /proc is unreadable, report offline rather than probing externally.
+        return False
 
 
-def reachable():
+def reachable(external):
     if not has_default_route():
         return False
+    if not external:
+        return True
     for host, port in TARGETS:
         sock = None
         try:
@@ -66,9 +69,10 @@ def reachable():
 
 
 def main():
+    external = "--external" in sys.argv[1:]
     state = None
     while True:
-        on = reachable()
+        on = reachable(external)
         if on != state:
             state = on
             emit("online 1" if on else "online 0")

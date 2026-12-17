@@ -8,6 +8,12 @@ assemble/disassemble, drag to move, and remembers its spot per monitor. It
 follows the active Omarchy theme and reacts to workspaces, system events,
 audio, media playback, battery, and AI agent activity.
 
+## Screenshots
+
+| Assembled | Disassembled |
+|---|---|
+| ![Oma_HUD assembled](docs/hud-assembled.png) | ![Oma_HUD disassembled](docs/hud-disassembled.png) |
+
 ## Features
 
 - **Assembled / disassembled HUD** with smoothly animated 3D ring morph and

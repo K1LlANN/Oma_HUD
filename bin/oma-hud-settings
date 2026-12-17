@@ -1,0 +1,206 @@
+#!/bin/bash
+# oma-hud-settings — read/write the Oma_HUD companion settings JSON.
+#
+#   oma-hud-settings path
+#   oma-hud-settings get <key>
+#   oma-hud-settings set <key> <value>
+#   oma-hud-settings json
+#   oma-hud-settings reset
+#   oma-hud-settings preset <compact|normal|showoff>
+#   oma-hud-settings remember-position <monitor> <left> <top> <x> <y>
+#   oma-hud-settings forget-position <monitor>
+#
+# Values are written as JSON booleans/numbers when they look like one,
+# otherwise as strings. Writes are atomic and serialized with flock so the
+# bar popup and the companion cannot clobber each other.
+set -euo pipefail
+
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+CFG="$CONFIG_HOME/omarchy/oma-hud/settings.json"
+LOCK_DIR="$STATE_HOME/omarchy/oma-hud"
+LOCK="$LOCK_DIR/settings.lock"
+
+mkdir -p "$(dirname "$CFG")" "$LOCK_DIR"
+
+defaults() {
+  cat <<'JSON'
+{
+  "visible": true,
+  "layer": "top",
+  "hudName": "Oma_HUD",
+  "x": 1452,
+  "y": 612,
+  "size": 420,
+  "opacity": 1.0,
+  "allWorkspaces": true,
+  "agentEffects": true,
+  "showStats": true,
+  "showStatText": true,
+  "centerOnEmpty": true,
+  "autoAssemble": true,
+  "themeAware": true,
+  "soundEnabled": true,
+  "soundVolume": 0.5,
+  "hoverDelayMs": 3000,
+  "assembled": false,
+  "profile": "normal",
+  "glowIntensity": 1.0,
+  "reduceMotion": false,
+  "positions": {}
+}
+JSON
+}
+
+is_int() {
+  [[ "${1:-}" =~ ^-?(0|[1-9][0-9]*)$ ]]
+}
+
+ensure_file() {
+  if [ ! -s "$CFG" ]; then
+    defaults > "$CFG"
+    return
+  fi
+  # Repair a truncated/hand-edited file rather than letting every consumer
+  # see an unreadable config.
+  if ! jq -e . "$CFG" >/dev/null 2>&1; then
+    defaults > "$CFG"
+    return
+  fi
+  # Add keys introduced by newer versions without ever overwriting a value the
+  # user already has. Existing wins because it is the right operand of `*`.
+  local merged tmp
+  merged="$(defaults | jq -c -s '.[0] * .[1]' - "$CFG" 2>/dev/null)" || merged=""
+  if [ -n "$merged" ] && [ "$(jq -c . "$CFG" 2>/dev/null)" != "$merged" ]; then
+    tmp="$(mktemp "$CFG.XXXXXX")"
+    printf '%s\n' "$merged" > "$tmp"
+    mv -f "$tmp" "$CFG"
+  fi
+}
+
+with_lock() {
+  exec 9>"$LOCK"
+  flock 9
+  ensure_file
+}
+
+write_file() {
+  local content="$1" tmp
+  tmp="$(mktemp "$CFG.XXXXXX")"
+  printf '%s\n' "$content" > "$tmp"
+  mv -f "$tmp" "$CFG"
+}
+
+usage() {
+  cat <<'EOF'
+usage: oma-hud-settings <command>
+
+  path                                  print the settings file path
+  get <key>                             print one value
+  set <key> <value>                     set one value
+  json                                  print the whole settings object
+  reset                                 restore defaults
+  preset <compact|normal|showoff>       apply a companion preset
+  remember-position <monitor> <left> <top> <x> <y>
+                                        save x/y and a monitor-local position
+  forget-position <monitor>             drop a saved monitor position
+EOF
+}
+
+cmd="${1:-json}"
+shift || true
+
+case "$cmd" in
+  path)
+    echo "$CFG"
+    ;;
+  json)
+    with_lock
+    cat "$CFG"
+    ;;
+  get)
+    key="${1:?usage: oma-hud-settings get <key>}"
+    with_lock
+    jq -r --arg k "$key" '.[$k] | if type == "boolean" then tostring elif . == null then empty else . end' "$CFG"
+    ;;
+  set)
+    key="${1:?usage: oma-hud-settings set <key> <value>}"
+    value="${2:-}"
+    with_lock
+    if [[ "$key" == "hudName" ]]; then
+      # Free-form label: keep it a string even if it looks numeric/boolean.
+      filter='.[$k] = $v'
+    else
+      case "$value" in
+        true|false|null)
+          filter='.[$k] = ($v | fromjson)'
+          ;;
+        *)
+          if [[ "$value" =~ ^-?(0|[1-9][0-9]*)(\.[0-9]+)?$ ]]; then
+            filter='.[$k] = ($v | tonumber)'
+          else
+            filter='.[$k] = $v'
+          fi
+          ;;
+      esac
+    fi
+    write_file "$(jq -c --arg k "$key" --arg v "$value" "$filter" "$CFG")"
+    ;;
+  preset)
+    preset="${1:-}"
+    case "$preset" in
+      compact)
+        size=300; opacity=0.85; show_stats=false; glow=0.75 ;;
+      normal)
+        size=420; opacity=1.0; show_stats=true; glow=1.0 ;;
+      showoff)
+        size=540; opacity=1.0; show_stats=true; glow=1.35 ;;
+      *)
+        echo "usage: oma-hud-settings preset <compact|normal|showoff>" >&2
+        exit 1
+        ;;
+    esac
+    with_lock
+    write_file "$(jq -c \
+      --arg p "$preset" --argjson size "$size" --argjson opacity "$opacity" \
+      --argjson stats "$show_stats" --argjson glow "$glow" \
+      '.profile = $p
+       | .size = $size
+       | .opacity = $opacity
+       | .showStats = $stats
+       | .agentEffects = true
+       | .glowIntensity = $glow' "$CFG")"
+    ;;
+  remember-position)
+    monitor="${1:?usage: oma-hud-settings remember-position <monitor> <left> <top> <x> <y>}"
+    left="${2:-}"; top="${3:-}"; x="${4:-}"; y="${5:-}"
+    if [ -n "$monitor" ] \
+       && is_int "$left" && is_int "$top" && is_int "$x" && is_int "$y" \
+       && [ "$left" -ge 0 ] && [ "$top" -ge 0 ]; then
+      with_lock
+      write_file "$(jq -c \
+        --arg m "$monitor" --argjson l "$left" --argjson t "$top" \
+        --argjson x "$x" --argjson y "$y" \
+        '.positions[$m] = {left: $l, top: $t, x: $x, y: $y} | .x = $x | .y = $y' "$CFG")"
+    else
+      echo "usage: oma-hud-settings remember-position <monitor> <left> <top> <x> <y>" >&2
+      exit 1
+    fi
+    ;;
+  forget-position)
+    monitor="${1:?usage: oma-hud-settings forget-position <monitor>}"
+    with_lock
+    write_file "$(jq -c --arg m "$monitor" 'del(.positions[$m])' "$CFG")"
+    ;;
+  reset)
+    with_lock
+    write_file "$(defaults | jq -c .)"
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  *)
+    usage >&2
+    exit 1
+    ;;
+esac

@@ -1,0 +1,138 @@
+# Oma_HUD — floating HUD companion for Omarchy
+
+Oma_HUD is a floating, animated HUD companion for **Omarchy** (Hyprland + Quickshell),
+ported from a 3D HUD concept into a native Quickshell layer-shell overlay.
+
+It is click-through until you hover (on the `top` layer), click to
+assemble/disassemble, drag to move, and remembers its spot per monitor. It
+follows the active Omarchy theme and reacts to workspaces, system events,
+audio, media playback, battery, and AI agent activity.
+
+## Features
+
+- **Assembled / disassembled HUD** with smoothly animated 3D ring morph and
+  click toggle; five-dot disassembled mode.
+- **Workspace-aware**: on an empty workspace it centers and switches to the
+  disassembled 500 px layout; returning to a filled workspace restores the
+  remembered position and assembled mode. Mode changes are applied at the new
+  spot, with a clean disappear/reappear transition.
+- **Drag & snap**: drag anywhere to move; positions are saved per monitor and
+  snap to screen edges/corners.
+- **Theme-aware**: follows `Commons.Color.accent` / `foreground` live when the
+  Omarchy theme changes.
+- **System stats**: CPU, RAM and temperature in the bottom-left, plus
+  load-driven rings. The text+icon readout can be toggled separately
+  (`showStatText`) while the rings keep following system load.
+- **Audio-reactive ring**: live waveform from the default audio sink (`cava`).
+- **Agent effects**: busy glow, run timer, sessions, tasks, tokens, approval
+  and error lines for OpenCode (via the bundled bridge) or any tool that calls
+  `oma-hud-agent`.
+- **Media toast**: top-center now-playing card on track changes with adaptive
+  title wrapping/shrinking so the card size never changes.
+- **Battery & power**: top-right battery + mic/cam badges, low-battery reminder
+  card (below 20 %, repeats every 5 minutes), and a bottom-right power-profile
+  icon (power-saver / balanced / performance; assembled mode).
+- **Connectivity, system events & opening greeting**: online/offline notice,
+  volume/brightness/mic/cam/notification/screenshot pulses, boot/welcome
+  overlay with weather, battery and agent summary, and update badge.
+- **Profiles & accessibility**: bar presets (Compact / Normal / Show-off),
+  glow intensity, sound effects with volume, and reduce motion (also follows
+  Omarchy's own reduce-motion setting).
+
+## Requirements
+
+- Omarchy with Hyprland and Quickshell (Omarchy shell).
+- Python 3 with `dbus` and `gi` (`python-dbus`, `python-gobject`).
+- `cava` for the audio waveform ring.
+- `playerctl` for MPRIS media metadata.
+- PipeWire / WirePlumber / PulseAudio tools: `pw-play`, `wpctl`, `pactl`.
+- `brightnessctl`, `dbus-monitor` (package `dbus`), `gdbus` (package `glib2`),
+  `curl`.
+- Optional: `checkupdates` (`pacman-contrib`), `yay` or `paru` for the update
+  badge; `power-profiles-daemon` for the power-profile indicator; OpenCode for
+  the agent bridge; a battery is optional.
+
+On Arch Linux / Omarchy:
+
+```bash
+sudo pacman -S --needed python python-dbus python-gobject cava playerctl \
+  pipewire wireplumber libpulse brightnessctl dbus glib2 curl pacman-contrib
+```
+
+## Install
+
+Add the plugin through Omarchy, then install its helper CLIs
+(`oma-hud-settings` and `oma-hud-agent`) into `~/.local/bin`:
+
+```bash
+omarchy plugin add https://github.com/bjorksander-netizen/Oma_HUD.git
+~/.config/omarchy/plugins/bjorn.oma-hud/install.sh
+# optional: OpenCode agent-state bridge
+~/.config/omarchy/plugins/bjorn.oma-hud/install.sh --opencode
+omarchy plugin enable bjorn.oma-hud
+```
+
+The bar control panel is a separate plugin:
+[Oma_HUD-control](https://github.com/bjorksander-netizen/Oma_HUD-control).
+
+### Updating
+
+```bash
+omarchy plugin update bjorn.oma-hud
+omarchy restart shell
+```
+
+## Usage
+
+- **Click** the HUD to toggle assembled/disassembled.
+- **Drag** it to move; release near an edge/corner to snap.
+- On the `top` layer the HUD is click-through until the pointer rests on it for
+  `hoverDelayMs` (default 3000 ms); `normal` and `bottom` layers take input
+  immediately.
+- Manage settings from the Oma_HUD Control bar widget or with `oma-hud-settings`:
+
+```bash
+oma-hud-settings get <key>
+oma-hud-settings set <key> <value>
+oma-hud-settings json
+oma-hud-settings preset compact|normal|showoff
+oma-hud-settings reset
+```
+
+Settings are stored in `~/.config/omarchy/oma-hud/settings.json`; the companion
+only writes through `oma-hud-settings` so updates stay atomic.
+
+Key settings: `visible`, `layer`, `hudName`, `x`, `y`, `size`, `opacity`,
+`allWorkspaces`, `agentEffects`, `showStats`, `showStatText`, `centerOnEmpty`, `autoAssemble`,
+`themeAware`, `soundEnabled`, `soundVolume`, `hoverDelayMs`, `assembled`,
+`profile`, `glowIntensity`, `reduceMotion`, `positions`. `hudName` is the
+center name shown in assembled mode (default `Oma_HUD`, max 16 characters);
+set it from the bar popup or with `oma-hud-settings set hudName "MY HUD"`.
+
+## Agent integration
+
+The HUD reads `~/.local/state/omarchy/oma-hud/agent.json`. Write it with the CLI:
+
+```bash
+oma-hud-agent busy
+oma-hud-agent idle
+oma-hud-agent status
+oma-hud-agent tasks 2
+oma-hud-agent approval on
+oma-hud-agent error "build failed"
+oma-hud-agent token 1234
+```
+
+Or install the OpenCode bridge (`./install.sh --opencode`) to track busy
+sessions, tool steps, permission prompts, errors and token usage automatically.
+
+## Credits
+
+- Inter font by The Inter Project Authors, licensed under the SIL Open Font
+  License 1.1 (`fonts/OFL.txt`).
+- Built for the [Omarchy](https://omarchy.org) desktop.
+
+## License
+
+MIT — see [LICENSE](LICENSE). The Inter font is licensed under the SIL Open
+Font License 1.1 (`fonts/OFL.txt`).

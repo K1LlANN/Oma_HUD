@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+# oma-hud-agent — "agent is working" state for the Oma_HUD companion.
+#
+#   oma-hud-agent busy              mark a session busy
+#   oma-hud-agent idle              clear busy
+#   oma-hud-agent status            print "busy" or "idle", always exit 0
+#   oma-hud-agent clear             reset the state file to idle
+#   oma-hud-agent test [seconds]    busy for N seconds (default 5), then idle
+#   oma-hud-agent tasks <n>         queued/pending task count
+#   oma-hud-agent approval on|off   waiting for user approval
+#   oma-hud-agent error [message]   error message ("clear" or empty clears it)
+#   oma-hud-agent token <n>         token usage counter (alias: tokens)
+#   oma-hud-agent json              print the state object
+#   oma-hud-agent path              print the state file path
+#
+# State file (~/.local/state/omarchy/oma-hud/agent.json):
+#
+#   { "busy": true, "sessions": 1, "tasks": 0, "approval": false,
+#     "error": "", "started": 1765900000, "updated": 1765900005, "tokens": 0 }
+#
+# The Oma_HUD companion reads "busy", "sessions", "tasks", "approval",
+# "error", "started" and "tokens" (missing file = idle). The OpenCode plugin
+# ~/.config/opencode/plugins/oma-hud-agent.js writes the same file for the
+# sessions it tracks; both take the same flock (agent.lock) and land the write
+# through tmp+mv, so parallel CLI calls and a running OpenCode cannot corrupt it
+# or clobber each other in the middle of a write.
+set -uo pipefail
+
+STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+DIR="$STATE_HOME/omarchy/oma-hud"
+FILE="$DIR/agent.json"
+LOCK="$DIR/agent.lock"
+
+usage() {
+  cat <<'EOF'
+usage: oma-hud-agent <command>
+
+  busy                 mark a session busy
+  idle                 clear busy
+  status               print "busy" or "idle"
+  clear                reset the state file to idle
+  test [seconds]       busy for N seconds (default 5), then idle
+  tasks <n>            set the queued task count
+  approval on|off      set waiting-for-approval state
+  error [message]      set an error message ("clear" or empty clears it)
+  token <n>            set the token usage counter (alias: tokens)
+  json                 print the state object
+  path                 print the state file path
+EOF
+}
+
+ensure_dir() {
+  [ -d "$DIR" ] || mkdir -p "$DIR" 2>/dev/null
+  [ -d "$DIR" ]
+}
+
+is_uint() {
+  [[ "${1:-}" =~ ^(0|[1-9][0-9]*)$ ]]
+}
+
+# Apply a jq filter to the current state under the shared lock, normalize the
+# schema and swap the file atomically. Extra args are passed straight to jq
+# (e.g. --arg msg ... or --argjson n ...).
+write_filter() {
+  local filter="$1"
+  shift
+  ensure_dir || return 1
+  { exec 9>"$LOCK"; } 2>/dev/null || return 1
+  if ! flock -w 2 9 2>/dev/null; then
+    exec 9>&-
+    return 1
+  fi
+  local cur now out tmp rc=0
+  now="$(date +%s)"
+  if [ -r "$FILE" ] && jq -e 'type == "object"' "$FILE" >/dev/null 2>&1; then
+    cur="$(cat "$FILE" 2>/dev/null)"
+  else
+    cur='{}'
+  fi
+  out="$(printf '%s' "$cur" | jq -c --argjson now "$now" "$@" "
+    ($filter)
+    | .updated = \$now
+    | {
+        busy: (.busy == true),
+        sessions: ((.sessions // 0) | if type == \"number\" then (if . < 0 then 0 else floor end) else 0 end),
+        tasks: ((.tasks // 0) | if type == \"number\" then (if . < 0 then 0 else floor end) else 0 end),
+        approval: (.approval == true),
+        error: (if (.error | type) == \"string\" then .error[0:120] else \"\" end),
+        started: ((.started // 0) | if type == \"number\" then floor else 0 end),
+        updated: .updated,
+        tokens: ((.tokens // 0) | if type == \"number\" then (if . < 0 then 0 else floor end) else 0 end)
+      }" 2>/dev/null)" || rc=1
+  if [ "$rc" -eq 0 ] && [ -n "$out" ]; then
+    tmp="$FILE.tmp.$$.$RANDOM"
+    if printf '%s\n' "$out" >"$tmp" 2>/dev/null; then
+      mv -f "$tmp" "$FILE" 2>/dev/null || rc=1
+    else
+      rc=1
+    fi
+    [ "$rc" -eq 0 ] || rm -f "$tmp" 2>/dev/null
+  fi
+  exec 9>&-
+  return "$rc"
+}
+
+read_busy() {
+  if [ -r "$FILE" ] && [ "$(jq -r 'if .busy == true then "true" else "false" end' "$FILE" 2>/dev/null)" = "true" ]; then
+    echo true
+  else
+    echo false
+  fi
+}
+
+cmd_busy() {
+  write_filter '
+    (.busy == true) as $was
+    | .started = (if ($was and (.started // 0) > 0) then .started else $now end)
+    | .busy = true
+    | .sessions = (if $was then ([(.sessions // 1), 1] | max) else 1 end)
+    | .tasks = (if $was then (.tasks // 0) else 0 end)
+    | .approval = (if $was then (.approval == true) else false end)
+    | .error = ""
+  '
+}
+
+cmd_idle() {
+  write_filter '
+    .busy = false
+    | .sessions = 0
+    | .tasks = 0
+    | .approval = false
+    | .error = ""
+    | .started = 0
+  '
+}
+
+cmd_clear() {
+  rm -f "$FILE".tmp.* 2>/dev/null
+  cmd_idle
+}
+
+cmd_status() {
+  if [ "$(read_busy)" = "true" ]; then
+    echo busy
+  else
+    echo idle
+  fi
+  return 0
+}
+
+cmd_json() {
+  if [ -r "$FILE" ] && jq -e 'type == "object"' "$FILE" >/dev/null 2>&1; then
+    jq -c . "$FILE" 2>/dev/null
+  else
+    printf '{"busy":false,"sessions":0,"tasks":0,"approval":false,"error":"","started":0,"updated":0,"tokens":0}\n'
+  fi
+}
+
+cmd_tasks() {
+  local n="${1:-}"
+  if ! is_uint "$n" || [ "$n" -gt 9999 ] 2>/dev/null; then
+    echo "oma-hud-agent: tasks needs a non-negative integer" >&2
+    return 1
+  fi
+  write_filter '.tasks = $n' --argjson n "$n"
+}
+
+cmd_approval() {
+  case "${1:-}" in
+    on|true|1)
+      write_filter '.approval = true'
+      ;;
+    off|false|0)
+      write_filter '.approval = false'
+      ;;
+    *)
+      echo "oma-hud-agent: usage: oma-hud-agent approval on|off" >&2
+      return 1
+      ;;
+  esac
+}
+
+cmd_error() {
+  local msg="${1:-}"
+  if [ "$msg" = "clear" ]; then msg=""; fi
+  if [ "${#msg}" -gt 120 ]; then msg="${msg:0:120}"; fi
+  write_filter '.error = $msg' --arg msg "$msg"
+}
+
+cmd_token() {
+  local n="${1:-}"
+  if ! is_uint "$n"; then
+    echo "oma-hud-agent: token needs a non-negative integer" >&2
+    return 1
+  fi
+  write_filter '.tokens = $n' --argjson n "$n"
+}
+
+cmd_test() {
+  local secs="${1:-5}" end
+  case "$secs" in
+    ''|*[!0-9]*) secs=5 ;;
+  esac
+  [ "$secs" -le 3600 ] 2>/dev/null || secs=3600
+  trap 'cmd_idle; exit 130' INT TERM
+  cmd_busy
+  end=$(( $(date +%s%N) + secs * 1000000000 ))
+  printf 'oma-hud-agent: busy (%ss)\n' "$secs" >&2
+  while [ "$(date +%s%N)" -lt "$end" ]; do
+    sleep 0.2
+    # Refresh "updated" so the file stays current; started/sessions/tasks are
+    # preserved because busy remains true across these writes.
+    write_filter '
+      (.busy == true) as $was
+      | .started = (if ($was and (.started // 0) > 0) then .started else $now end)
+      | .busy = true
+      | .sessions = (if $was then ([(.sessions // 1), 1] | max) else 1 end)
+    '
+  done
+  cmd_idle
+  printf 'oma-hud-agent: idle\n' >&2
+}
+
+cmd="${1:-}"
+[ $# -gt 0 ] && shift
+
+case "$cmd" in
+  busy)     cmd_busy ;;
+  idle)     cmd_idle ;;
+  status)   cmd_status ;;
+  clear)    cmd_clear ;;
+  test)     cmd_test "${1:-5}" ;;
+  tasks)    cmd_tasks "${1:-}" ;;
+  approval) cmd_approval "${1:-}" ;;
+  error)    cmd_error "${1:-}" ;;
+  token|tokens) cmd_token "${1:-}" ;;
+  json)     cmd_json ;;
+  path)     printf '%s\n' "$FILE" ;;
+  -h|--help|help) usage ;;
+  "")
+    usage >&2
+    exit 1
+    ;;
+  *)
+    printf 'oma-hud-agent: unknown command: %s\n' "$cmd" >&2
+    usage >&2
+    exit 1
+    ;;
+esac

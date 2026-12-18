@@ -21,9 +21,27 @@ CFG="$CONFIG_HOME/omarchy/oma-hud/settings.json"
 LOCK_DIR="$STATE_HOME/omarchy/oma-hud"
 LOCK="$LOCK_DIR/settings.lock"
 
-mkdir -p "$(dirname "$CFG")" "$STATE_HOME/omarchy" 2>/dev/null || true
-mkdir -p -m 700 "$LOCK_DIR" 2>/dev/null || true
-[ -d "$LOCK_DIR" ] && chmod 700 "$LOCK_DIR" 2>/dev/null || true
+mkdir -p "$(dirname "$CFG")" 2>/dev/null || true
+
+# State/temp files live in a private directory owned by the current user.
+# Refuse a symlink at the state directory so a migration never follows it and
+# chmods an unrelated target.
+ensure_state_dir() {
+  local owner mode
+  mkdir -p "$STATE_HOME" "$STATE_HOME/omarchy" 2>/dev/null || return 1
+  [ -L "$LOCK_DIR" ] && return 1
+  if [ ! -e "$LOCK_DIR" ]; then
+    mkdir -m 700 "$LOCK_DIR" 2>/dev/null || return 1
+  fi
+  [ -d "$LOCK_DIR" ] || return 1
+  owner="$(stat -c '%u' "$LOCK_DIR" 2>/dev/null)" || return 1
+  [ "$owner" = "$(id -u)" ] || return 1
+  mode="$(stat -c '%a' "$LOCK_DIR" 2>/dev/null)" || return 1
+  if [ "$mode" != "700" ]; then
+    chmod 700 -- "$LOCK_DIR" 2>/dev/null || return 1
+  fi
+  [ "$(stat -c '%a' "$LOCK_DIR" 2>/dev/null)" = "700" ]
+}
 
 defaults() {
   cat <<'JSON'
@@ -83,7 +101,20 @@ ensure_file() {
 }
 
 with_lock() {
-  exec 9>"$LOCK"
+  ensure_state_dir || { echo "oma-hud-settings: unsafe state directory: $LOCK_DIR" >&2; exit 1; }
+  [ -L "$LOCK" ] && { echo "oma-hud-settings: refusing symlink lock: $LOCK" >&2; exit 1; }
+  if [ -e "$LOCK" ]; then
+    [ -f "$LOCK" ] || { echo "oma-hud-settings: unsafe lock file: $LOCK" >&2; exit 1; }
+    [ "$(stat -c '%u' "$LOCK" 2>/dev/null)" = "$(id -u)" ] \
+      || { echo "oma-hud-settings: lock file is not owned by you: $LOCK" >&2; exit 1; }
+  fi
+  exec 9>>"$LOCK"
+  if [ -L "$LOCK" ] || [ ! -f "$LOCK" ] \
+     || [ "$(stat -c '%u' "$LOCK" 2>/dev/null)" != "$(id -u)" ]; then
+    echo "oma-hud-settings: unsafe lock file: $LOCK" >&2
+    exit 1
+  fi
+  chmod 600 -- "$LOCK" 2>/dev/null || true
   flock 9
   ensure_file
 }

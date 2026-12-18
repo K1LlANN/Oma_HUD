@@ -31,8 +31,8 @@ audio, media playback, battery, and AI agent activity.
   (`showStatText`) while the rings keep following system load.
 - **Audio-reactive ring**: live waveform from the default audio sink (`cava`).
 - **Agent effects**: busy glow, run timer, sessions, tasks, tokens, approval
-  and error lines for OpenCode (via the bundled bridge) or any tool that calls
-  `oma-hud-agent`.
+  and error lines for any agent: optional hooks for Claude Code, Codex,
+  Gemini CLI and OpenCode, or any tool that calls `oma-hud-agent`.
 - **Media toast**: top-center now-playing card on track changes with adaptive
   title wrapping/shrinking so the card size never changes.
 - **Battery & power**: top-right battery + mic/cam badges, low-battery reminder
@@ -55,16 +55,16 @@ audio, media playback, battery, and AI agent activity.
 - `playerctl` for MPRIS media metadata.
 - PipeWire / WirePlumber / PulseAudio tools: `pw-play`, `wpctl`, `pactl`.
 - `brightnessctl`, `dbus-monitor` (package `dbus`), `gdbus` (package `glib2`),
-  `curl`.
+  `curl`, `jq`.
 - Optional: `checkupdates` (`pacman-contrib`), `yay` or `paru` for the update
-  badge; `power-profiles-daemon` for the power-profile indicator; OpenCode for
-  the agent bridge; a battery is optional.
+  badge; `power-profiles-daemon` for the power-profile indicator; Claude Code,
+  Codex, Gemini CLI or OpenCode for the agent hooks; a battery is optional.
 
 On Arch Linux / Omarchy:
 
 ```bash
 sudo pacman -S --needed python python-dbus python-gobject cava playerctl \
-  pipewire wireplumber libpulse brightnessctl dbus glib2 curl pacman-contrib
+  pipewire wireplumber libpulse brightnessctl dbus glib2 curl jq pacman-contrib
 ```
 
 ## Install
@@ -75,9 +75,30 @@ Add the plugin through Omarchy, then install its helper CLIs
 ```bash
 omarchy plugin add https://github.com/bjorksander-netizen/Oma_HUD.git
 ~/.config/omarchy/plugins/bjorn.oma-hud/install.sh
-# optional: OpenCode agent-state bridge
-~/.config/omarchy/plugins/bjorn.oma-hud/install.sh --opencode
 omarchy plugin enable bjorn.oma-hud
+```
+
+Optional agent activity bridges (hooks for Claude Code, Codex, Gemini CLI and
+OpenCode; re-run any time to refresh or connect more):
+
+```bash
+# connect every supported agent
+~/.config/omarchy/plugins/bjorn.oma-hud/install.sh --agents all
+# or only some, e.g.
+~/.config/omarchy/plugins/bjorn.oma-hud/install.sh --agents claude,codex
+# OpenCode-only shortcut from earlier versions still works
+~/.config/omarchy/plugins/bjorn.oma-hud/install.sh --opencode
+```
+
+Hooks point at the plugin's `bin/oma-hud-agent-hook` and the OpenCode bridge
+is symlinked into `~/.config/opencode/plugins/oma-hud-agent.js`, so later
+plugin updates apply automatically. Each provider config is backed up before a
+real change, and only Oma_HUD's own entries are added or removed. Check or
+disconnect with:
+
+```bash
+~/.config/omarchy/plugins/bjorn.oma-hud/bin/oma-hud-agent-setup --status
+~/.config/omarchy/plugins/bjorn.oma-hud/bin/oma-hud-agent-setup --remove all
 ```
 
 The bar control panel is a separate plugin:
@@ -87,8 +108,16 @@ The bar control panel is a separate plugin:
 
 ```bash
 omarchy plugin update bjorn.oma-hud
+~/.config/omarchy/plugins/bjorn.oma-hud/install.sh
 omarchy restart shell
 ```
+
+Re-running `install.sh` updates the helper CLIs in `~/.local/bin` and
+automatically refreshes any agent bridge already connected (migrating an old
+copied OpenCode bridge to the plugin symlink). Do not skip it: `omarchy plugin
+update` alone only updates files inside the plugin directory, so helper copies
+in `~/.local/bin` (and old copied bridges) would otherwise stay on the old
+version.
 
 ## Usage
 
@@ -128,16 +157,19 @@ set it from the bar popup or with `oma-hud-settings set hudName "MY HUD"`.
   `true` (or enable **Weather lookup** in the bar panel) if you want the
   configured weather location sent to `wttr.in`.
 - Agent and session state live in `~/.local/state/omarchy/oma-hud/`, created
-  as a private `0700` directory owned by you; state files are written
-  exclusively with mode `0600`. The agent `error` field stores only a fixed
-  failure marker, never raw provider or execution error text.
+  as a private `0700` directory owned by you; state/source/lock/temp files are
+  written exclusively with mode `0600`. Agent hooks store only
+  busy/approval/error markers and hashed session keys, never prompts, tool
+  arguments, file paths, messages or raw error text. The aggregate
+  `agent.json` `error` field stores only a fixed failure marker.
 
 ## Removal
 
 ```bash
+~/.config/omarchy/plugins/bjorn.oma-hud/bin/oma-hud-agent-setup --remove all
 omarchy plugin remove bjorn.oma-hud
 rm -f ~/.local/bin/oma-hud-settings ~/.local/bin/oma-hud-agent
-# if you installed the OpenCode bridge
+# fallback if the plugin folder was removed while OpenCode was still connected
 rm -f ~/.config/opencode/plugins/oma-hud-agent.js
 ```
 
@@ -148,7 +180,8 @@ you want a completely clean uninstall. If you also use the bar panel, remove
 
 ## Agent integration
 
-The HUD reads `~/.local/state/omarchy/oma-hud/agent.json`. Write it with the CLI:
+The HUD reads `~/.local/state/omarchy/oma-hud/agent.json`; a missing file means
+idle. The CLI is provider-agnostic, so any agent or tool can drive it:
 
 ```bash
 oma-hud-agent busy
@@ -160,10 +193,20 @@ oma-hud-agent error "build failed"
 oma-hud-agent token 1234
 ```
 
-Or install the OpenCode bridge (`./install.sh --opencode`) to track busy
-sessions, tool steps, permission prompts, errors and token usage automatically.
-`oma-hud-agent error [message]` records only that a failure happened; the
-message text itself is not written to disk.
+`oma-hud-agent error [message]` records only a fixed failure marker; the
+message text itself is never written to disk. Manual CLI calls, the OpenCode
+plugin and the Claude Code/Codex/Gemini CLI hooks all write private per-source
+records under `~/.local/state/omarchy/oma-hud/` and are merged, so multiple
+providers can be busy at once and the session count adds up.
+
+Install the automatic hooks with `install.sh --agents all` (or a subset such as
+`--agents claude,codex`; see [Install](#install)). They listen for
+prompt/tool/stop/permission events and store only busy, approval and failure
+markers plus a hashed session key. Other agent providers can call
+`oma-hud-agent` from their own hooks, or pipe their hook JSON to
+`~/.config/omarchy/plugins/bjorn.oma-hud/bin/oma-hud-agent-hook` (`--agent
+claude`/`codex` use the Claude Code/Codex hook schema, `--agent gemini` maps
+Gemini CLI events).
 
 ## Credits
 

@@ -19,12 +19,14 @@
 // { type, data: { sessionID, ... } }. Some events are delivered more than once,
 // so busy sessions live in a Set and writes happen on transitions only.
 //
-// Writes land through tmp + rename under the same flock file the `oma-hud-agent`
-// CLI takes (agent.lock), so CLI and plugin cannot interleave a half-written
-// file. The state directory is kept private (0700, owned by this user) and the
-// temp/lock files are created exclusively with mode 0600. `error` is only a
-// fixed marker ("error" or "") — raw provider/execution error text is never
-// persisted.
+// Writes go through the shared `oma-hud-agent sync-source opencode`
+// aggregator (same flock file, tmp+mv), which merges OpenCode with hook/manual
+// sources from other agent providers into agent.json. If the CLI is not
+// installed, the plugin falls back to writing agent.json directly under the
+// same lock. The state directory is kept private (0700, owned by this user)
+// and the temp/lock files are created exclusively with mode 0600. `error` is
+// only a fixed marker ("error" or "") — raw provider/execution error text is
+// never persisted.
 //
 // Nothing in here may throw or block the client: a missing, unwritable or
 // garbage state dir just means the file is not written this time.
@@ -88,25 +90,33 @@ function privateLockFile(lock) {
   }
 }
 
-// Atomic write of the whole state. Never throws.
-function writeState(state) {
+function stateCli() {
+  const home = process.env.HOME || process.env.USERPROFILE || ""
+  if (home) {
+    const local = path.join(home, ".local", "bin", "oma-hud-agent")
+    try {
+      if (fs.statSync(local).isFile()) return local
+    } catch {}
+  }
+  return "oma-hud-agent"
+}
+
+// Atomic write of the whole state when the aggregator CLI is unavailable.
+function writeDirect(fields) {
   const dir = privateStateDir()
   if (!dir) return
   const file = path.join(dir, "agent.json")
   const lock = path.join(dir, "agent.lock")
   const now = Math.floor(Date.now() / 1000)
-  const busy = Boolean(state.busy)
-  const hasError = state.error === true || (typeof state.error === "string" && state.error.length > 0)
   const payload = `${JSON.stringify({
-    busy,
-    sessions: Math.max(0, Math.trunc(Number(state.sessions) || 0)),
-    tasks: Math.max(0, Math.trunc(Number(state.tasks) || 0)),
-    approval: Boolean(state.approval),
-    // Fixed marker only; never persist raw provider or execution error text.
-    error: hasError ? "error" : "",
-    started: busy ? Math.max(0, Math.trunc(Number(state.started) || 0)) : 0,
+    busy: fields.busy,
+    sessions: fields.sessions,
+    tasks: fields.tasks,
+    approval: fields.approval,
+    error: fields.error,
+    started: fields.started,
     updated: now,
-    tokens: Math.max(0, Math.trunc(Number(state.tokens) || 0)),
+    tokens: fields.tokens,
   })}\n`
   let tmp = null
   try {
@@ -142,6 +152,33 @@ function writeState(state) {
       } catch {}
     }
   }
+}
+
+// Atomic write of the whole state. Never throws.
+function writeState(state) {
+  const busy = Boolean(state.busy)
+  const hasError = state.error === true || (typeof state.error === "string" && state.error.length > 0)
+  const fields = {
+    busy,
+    sessions: Math.max(0, Math.trunc(Number(state.sessions) || 0)),
+    tasks: Math.max(0, Math.trunc(Number(state.tasks) || 0)),
+    approval: Boolean(state.approval),
+    // Fixed marker only; never persist raw provider or execution error text.
+    error: hasError ? "error" : "",
+    started: busy ? Math.max(0, Math.trunc(Number(state.started) || 0)) : 0,
+    tokens: Math.max(0, Math.trunc(Number(state.tokens) || 0)),
+  }
+  // Prefer the shared aggregator so OpenCode coexists with other providers'
+  // hook/manual state. Fall back to a direct write only when the CLI is absent.
+  try {
+    const r = spawnSync(stateCli(), ["sync-source", "opencode"], {
+      input: `${JSON.stringify(fields)}\n`,
+      stdio: ["pipe", "ignore", "ignore"],
+      timeout: 1500,
+    })
+    if (r && !r.error && r.status === 0) return
+  } catch {}
+  writeDirect(fields)
 }
 
 function sessionID(event) {

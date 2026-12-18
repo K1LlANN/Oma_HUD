@@ -1,0 +1,373 @@
+#!/usr/bin/env -S python3 -S
+"""Connect coding agents to the Oma_HUD companion, or disconnect them.
+
+  oma-hud-agent-setup [agent...]            connect agents
+  oma-hud-agent-setup --remove [agent...]   remove only Oma_HUD's parts
+  oma-hud-agent-setup --refresh             reconnect every agent already connected
+  oma-hud-agent-setup --status              JSON: which agents are connected
+
+  agents: claude, codex, gemini, opencode, or "all"
+
+Hooks point at this plugin's bin/oma-hud-agent-hook (so plugin updates apply
+automatically) and only write busy/approval/error state, never prompts, tool
+text or error messages. Every config file is backed up before a real change;
+only entries that point at Oma_HUD's hook are ever added or removed, so other
+hooks already in the same file stay untouched.
+"""
+
+import json
+import os
+import shlex
+import shutil
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+HOOK = os.path.join(HERE, "oma-hud-agent-hook")
+OPENCODE_PLUGIN = os.path.realpath(os.path.join(HERE, "..", "opencode", "oma-hud-agent.js"))
+HOME = os.path.expanduser("~")
+XDG_CONFIG = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+
+AGENTS = ["claude", "codex", "gemini", "opencode"]
+
+CLAUDE_EVENTS = [
+    "SessionStart",
+    "SessionEnd",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "PermissionDenied",
+    "Notification",
+    "Elicitation",
+    "Stop",
+    "StopFailure",
+    "PreCompact",
+    "PostCompact",
+    "PermissionRequest",
+]
+CODEX_EVENTS = [
+    "SessionStart",
+    "SessionEnd",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PostToolUse",
+    "Stop",
+    "PreCompact",
+    "PostCompact",
+    "Interrupt",
+    "PermissionRequest",
+]
+GEMINI_EVENTS = [
+    "SessionStart",
+    "SessionEnd",
+    "BeforeAgent",
+    "AfterAgent",
+    "BeforeTool",
+    "AfterTool",
+    "PreCompress",
+    "Notification",
+]
+TOOL_EVENTS = {
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "PermissionDenied",
+    "PermissionRequest",
+    "BeforeTool",
+    "AfterTool",
+}
+
+
+def claude_file():
+    return os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude"), "settings.json")
+
+
+def codex_file():
+    return os.path.join(os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex"), "hooks.json")
+
+
+def gemini_file():
+    return os.path.join(HOME, ".gemini", "settings.json")
+
+
+def opencode_file():
+    return os.path.join(XDG_CONFIG, "opencode", "plugins", "oma-hud-agent.js")
+
+
+def hook_command(agent):
+    return f"{shlex.quote(HOOK)} --agent {agent}"
+
+
+def load(path):
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read().strip()
+        data = json.loads(text) if text else {}
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"oma-hud-agent-setup: cannot read {path}: {exc}")
+    if not isinstance(data, dict):
+        raise SystemExit(f"oma-hud-agent-setup: {path} is not a JSON object; refusing to edit it")
+    return data
+
+
+def save(path, data):
+    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    old_text = None
+    old_mode = None
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as handle:
+                old_text = handle.read()
+            old_mode = os.stat(path).st_mode & 0o777
+        except OSError:
+            old_text = None
+    if old_text == text:
+        return False
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if os.path.exists(path):
+        shutil.copy2(path, f"{path}.bak.oma-hud.{int(time.time())}")
+    tmp = f"{path}.tmp.oma-hud.{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        if old_mode is not None:
+            os.chmod(tmp, old_mode)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    return True
+
+
+def entry_is_ours(entry):
+    if not isinstance(entry, dict):
+        return False
+    hooks = entry.get("hooks")
+    if not isinstance(hooks, list):
+        return False
+    for handler in hooks:
+        if isinstance(handler, dict) and "oma-hud-agent-hook" in str(handler.get("command", "")):
+            return True
+    return False
+
+
+def strip(settings):
+    hooks = settings.get("hooks")
+    if not isinstance(hooks, dict):
+        return settings
+    for event in list(hooks):
+        entries = hooks[event]
+        if not isinstance(entries, list):
+            continue
+        kept = [entry for entry in entries if not entry_is_ours(entry)]
+        if kept:
+            hooks[event] = kept
+        else:
+            del hooks[event]
+    if hooks:
+        settings["hooks"] = hooks
+    else:
+        settings.pop("hooks", None)
+    return settings
+
+
+def has_ours(settings):
+    hooks = settings.get("hooks")
+    if not isinstance(hooks, dict):
+        return False
+    return any(
+        entry_is_ours(entry)
+        for entries in hooks.values()
+        if isinstance(entries, list)
+        for entry in entries
+    )
+
+
+def install_hooks(path, agent, events, gemini=False):
+    settings = load(path)
+    strip(settings)
+    hooks = settings.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        raise SystemExit(f"oma-hud-agent-setup: {path} has a non-object hooks value; refusing to edit it")
+    for event in events:
+        handler = {"type": "command", "command": hook_command(agent)}
+        if agent == "gemini":
+            # Gemini CLI hook timeouts are milliseconds and hooks are synchronous.
+            handler["timeout"] = 5000
+        elif event == "PermissionRequest":
+            # Keep permission handling synchronous (as the providers expect)
+            # while the hook still returns immediately without a decision.
+            handler["timeout"] = 5
+        else:
+            handler.update({"async": True, "timeout": 5})
+        entry = {"hooks": [handler]}
+        if agent == "claude" and event in TOOL_EVENTS:
+            entry["matcher"] = "*"
+        hooks.setdefault(event, []).append(entry)
+    save(path, settings)
+    return path
+
+
+def remove_hooks(path):
+    if not os.path.exists(path):
+        return
+    settings = load(path)
+    if not has_ours(settings):
+        return
+    strip(settings)
+    save(path, settings)
+
+
+def opencode_is_ours(target):
+    if not os.path.lexists(target):
+        return False
+    if os.path.islink(target):
+        try:
+            link = os.readlink(target)
+        except OSError:
+            return False
+        return "oma-hud-agent.js" in link
+    if os.path.isfile(target):
+        try:
+            with open(target, "rb") as handle:
+                head = handle.read(16384).decode("utf-8", "replace").lower()
+        except OSError:
+            return False
+        return "oma-hud" in head or "oma_hud" in head
+    return False
+
+
+def install_opencode():
+    target = opencode_file()
+    if os.path.lexists(target) and not opencode_is_ours(target):
+        raise SystemExit(
+            f"oma-hud-agent-setup: {target} exists and is not Oma_HUD's bridge; refusing to replace it"
+        )
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    if os.path.lexists(target):
+        os.remove(target)
+    os.symlink(OPENCODE_PLUGIN, target)
+    return target
+
+
+def remove_opencode():
+    target = opencode_file()
+    if opencode_is_ours(target):
+        os.remove(target)
+
+
+def install(agent):
+    if agent == "claude":
+        return install_hooks(claude_file(), "claude", CLAUDE_EVENTS)
+    if agent == "codex":
+        return install_hooks(codex_file(), "codex", CODEX_EVENTS)
+    if agent == "gemini":
+        return install_hooks(gemini_file(), "gemini", GEMINI_EVENTS, gemini=True)
+    if agent == "opencode":
+        return install_opencode()
+    raise SystemExit(f"Unknown agent: {agent} (choose from {', '.join(AGENTS)})")
+
+
+def remove(agent):
+    if agent == "claude":
+        remove_hooks(claude_file())
+    elif agent == "codex":
+        remove_hooks(codex_file())
+    elif agent == "gemini":
+        remove_hooks(gemini_file())
+    elif agent == "opencode":
+        remove_opencode()
+    else:
+        raise SystemExit(f"Unknown agent: {agent} (choose from {', '.join(AGENTS)})")
+
+
+def status():
+    def hooked(path):
+        try:
+            return has_ours(load(path))
+        except SystemExit:
+            return False
+
+    return {
+        "claude": hooked(claude_file()),
+        "codex": hooked(codex_file()),
+        "gemini": hooked(gemini_file()),
+        "opencode": opencode_is_ours(opencode_file()),
+    }
+
+
+def usage():
+    print(
+        """usage: oma-hud-agent-setup [agent...]
+       oma-hud-agent-setup --remove [agent...]
+       oma-hud-agent-setup --refresh
+       oma-hud-agent-setup --status
+
+agents: claude, codex, gemini, opencode, or "all\"""",
+        file=sys.stderr,
+    )
+
+
+def main():
+    args = sys.argv[1:]
+    if "--help" in args or "-h" in args:
+        usage()
+        return 0
+    if not args:
+        usage()
+        return 1
+    status_flag = "--status" in args
+    remove_flag = "--remove" in args
+    refresh_flag = "--refresh" in args
+    agents = [arg for arg in args if not arg.startswith("--")]
+
+    if status_flag:
+        print(json.dumps(status()))
+        return 0
+
+    if not os.path.isfile(HOOK):
+        raise SystemExit(f"oma-hud-agent-setup: hook script missing: {HOOK}")
+    if not os.path.isfile(OPENCODE_PLUGIN):
+        raise SystemExit(f"oma-hud-agent-setup: OpenCode bridge missing: {OPENCODE_PLUGIN}")
+
+    if refresh_flag and not agents:
+        current = status()
+        found = False
+        for agent in AGENTS:
+            if current.get(agent):
+                found = True
+                path = install(agent)
+                print(f"Refreshed {agent} integration for Oma_HUD ({path})")
+        if not found:
+            print("No existing Oma_HUD agent integrations to refresh")
+        return 0
+
+    if not agents:
+        usage()
+        return 1
+    if "all" in agents:
+        agents = list(AGENTS)
+    seen = []
+    for agent in agents:
+        if agent not in AGENTS:
+            raise SystemExit(f"Unknown agent: {agent} (choose from {', '.join(AGENTS)}, all)")
+        if agent not in seen:
+            seen.append(agent)
+    for agent in seen:
+        if remove_flag:
+            remove(agent)
+            print(f"Disconnected {agent} from Oma_HUD")
+        else:
+            path = install(agent)
+            print(f"Connected {agent} to Oma_HUD ({path})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

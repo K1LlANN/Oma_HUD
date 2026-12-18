@@ -11,16 +11,20 @@
 Hooks point at this plugin's bin/oma-hud-agent-hook (so plugin updates apply
 automatically) and only write busy/approval/error state, never prompts, tool
 text or error messages. Every config file is backed up before a real change;
-only entries that point at Oma_HUD's hook are ever added or removed, so other
-hooks already in the same file stay untouched.
+only Oma_HUD's own handlers are ever added or removed, so unrelated hooks — even
+inside the same matcher group — stay untouched. Config updates verify the file
+still matches the snapshot they were based on and retry on concurrent edits.
 """
 
+import copy
+import fcntl
 import json
 import os
 import shlex
-import shutil
 import sys
+import tempfile
 import time
+from contextlib import contextmanager
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 HOOK = os.path.join(HERE, "oma-hud-agent-hook")
@@ -113,51 +117,152 @@ def load(path):
     return data
 
 
-def save(path, data):
-    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-    old_text = None
-    old_mode = None
-    if os.path.exists(path):
-        try:
-            with open(path, encoding="utf-8") as handle:
-                old_text = handle.read()
-            old_mode = os.stat(path).st_mode & 0o777
-        except OSError:
-            old_text = None
-    if old_text == text:
-        return False
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    if os.path.exists(path):
-        shutil.copy2(path, f"{path}.bak.oma-hud.{int(time.time())}")
-    tmp = f"{path}.tmp.oma-hud.{os.getpid()}"
+def read_snapshot(path):
     try:
-        with open(tmp, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        if old_mode is not None:
-            os.chmod(tmp, old_mode)
-        os.replace(tmp, path)
+        with open(path, "rb") as handle:
+            raw = handle.read()
+            mode = os.fstat(handle.fileno()).st_mode & 0o777
+    except FileNotFoundError:
+        return {}, None, None
+    except OSError as exc:
+        raise SystemExit(f"oma-hud-agent-setup: cannot read {path}: {exc}")
+    try:
+        text = raw.decode("utf-8").strip()
+        data = json.loads(text) if text else {}
+    except (UnicodeError, ValueError) as exc:
+        raise SystemExit(f"oma-hud-agent-setup: cannot read {path}: {exc}")
+    if not isinstance(data, dict):
+        raise SystemExit(f"oma-hud-agent-setup: {path} is not a JSON object; refusing to edit it")
+    return data, raw, mode
+
+
+def snapshot_matches(path, raw):
+    if raw is None:
+        return not os.path.lexists(path)
+    try:
+        with open(path, "rb") as handle:
+            return handle.read() == raw
+    except OSError:
+        return False
+
+
+@contextmanager
+def directory_lock(path):
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
     finally:
-        if os.path.exists(tmp):
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def write_backup(path, raw, mode):
+    while True:
+        backup = f"{path}.bak.oma-hud.{time.time_ns()}"
+        try:
+            fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            break
+        except FileExistsError:
+            continue
+    try:
+        view = memoryview(raw)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(backup, mode if mode is not None else 0o600)
+    except OSError:
+        pass
+
+
+def write_snapshot(path, raw, mode, data):
+    """Replace path only if it still matches the snapshot we loaded.
+
+    Returns True on write, False if unnecessary, or "retry" if the file was
+    concurrently edited.
+    """
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    if mode is None:
+        umask = os.umask(0)
+        os.umask(umask)
+        file_mode = 0o666 & ~umask
+    else:
+        file_mode = mode
+    if not snapshot_matches(path, raw):
+        return "retry"
+    fd, tmp = tempfile.mkstemp(
+        prefix=f".{os.path.basename(path)}.tmp.oma-hud.", dir=directory
+    )
+    try:
+        try:
+            os.fchmod(fd, file_mode)
+            encoded = text.encode("utf-8")
+            view = memoryview(encoded)
+            while view:
+                written = os.write(fd, view)
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if not snapshot_matches(path, raw):
+            return "retry"
+        if raw is not None:
+            write_backup(path, raw, mode)
+        if not snapshot_matches(path, raw):
+            return "retry"
+        os.replace(tmp, path)
+        tmp = None
+        return True
+    finally:
+        if tmp is not None:
             try:
                 os.remove(tmp)
             except OSError:
                 pass
-    return True
 
 
-def entry_is_ours(entry):
-    if not isinstance(entry, dict):
+def edit_config(path, transform):
+    """Apply transform to the latest config, retrying on concurrent edits."""
+    with directory_lock(path):
+        for attempt in range(20):
+            original, raw, mode = read_snapshot(path)
+            updated = transform(copy.deepcopy(original))
+            if updated == original:
+                return False
+            result = write_snapshot(path, raw, mode, updated)
+            if result != "retry":
+                return bool(result)
+            time.sleep(0.01 * min(attempt + 1, 5))
+    raise SystemExit(
+        f"oma-hud-agent-setup: {path} changed repeatedly while updating; refusing to overwrite it"
+    )
+
+
+def handler_is_ours(handler):
+    if not isinstance(handler, dict):
         return False
-    hooks = entry.get("hooks")
-    if not isinstance(hooks, list):
+    command = handler.get("command")
+    if not isinstance(command, str):
         return False
-    for handler in hooks:
-        if isinstance(handler, dict) and "oma-hud-agent-hook" in str(handler.get("command", "")):
-            return True
-    return False
+    try:
+        parts = shlex.split(command)
+    except ValueError:
+        return False
+    return bool(parts) and os.path.basename(parts[0]) == "oma-hud-agent-hook"
 
 
 def strip(settings):
+    """Remove only Oma_HUD handlers, preserving shared matcher groups."""
     hooks = settings.get("hooks")
     if not isinstance(hooks, dict):
         return settings
@@ -165,9 +270,26 @@ def strip(settings):
         entries = hooks[event]
         if not isinstance(entries, list):
             continue
-        kept = [entry for entry in entries if not entry_is_ours(entry)]
-        if kept:
-            hooks[event] = kept
+        kept_entries = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                kept_entries.append(entry)
+                continue
+            handlers = entry.get("hooks")
+            if not isinstance(handlers, list):
+                kept_entries.append(entry)
+                continue
+            kept_handlers = [
+                handler for handler in handlers if not handler_is_ours(handler)
+            ]
+            if len(kept_handlers) == len(handlers):
+                kept_entries.append(entry)
+            elif kept_handlers:
+                new_entry = dict(entry)
+                new_entry["hooks"] = kept_handlers
+                kept_entries.append(new_entry)
+        if kept_entries:
+            hooks[event] = kept_entries
         else:
             del hooks[event]
     if hooks:
@@ -181,47 +303,53 @@ def has_ours(settings):
     hooks = settings.get("hooks")
     if not isinstance(hooks, dict):
         return False
-    return any(
-        entry_is_ours(entry)
-        for entries in hooks.values()
-        if isinstance(entries, list)
-        for entry in entries
-    )
+    for entries in hooks.values():
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            handlers = entry.get("hooks")
+            if isinstance(handlers, list) and any(
+                handler_is_ours(handler) for handler in handlers
+            ):
+                return True
+    return False
 
 
 def install_hooks(path, agent, events, gemini=False):
-    settings = load(path)
-    strip(settings)
-    hooks = settings.setdefault("hooks", {})
-    if not isinstance(hooks, dict):
-        raise SystemExit(f"oma-hud-agent-setup: {path} has a non-object hooks value; refusing to edit it")
-    for event in events:
-        handler = {"type": "command", "command": hook_command(agent)}
-        if agent == "gemini":
-            # Gemini CLI hook timeouts are milliseconds and hooks are synchronous.
-            handler["timeout"] = 5000
-        elif event == "PermissionRequest":
-            # Keep permission handling synchronous (as the providers expect)
-            # while the hook still returns immediately without a decision.
-            handler["timeout"] = 5
-        else:
-            handler.update({"async": True, "timeout": 5})
-        entry = {"hooks": [handler]}
-        if agent == "claude" and event in TOOL_EVENTS:
-            entry["matcher"] = "*"
-        hooks.setdefault(event, []).append(entry)
-    save(path, settings)
+    def transform(settings):
+        strip(settings)
+        hooks = settings.setdefault("hooks", {})
+        if not isinstance(hooks, dict):
+            raise SystemExit(
+                f"oma-hud-agent-setup: {path} has a non-object hooks value; refusing to edit it"
+            )
+        for event in events:
+            handler = {"type": "command", "command": hook_command(agent)}
+            if agent == "gemini":
+                # Gemini CLI hook timeouts are milliseconds and hooks are synchronous.
+                handler["timeout"] = 5000
+            elif event == "PermissionRequest":
+                # Keep permission handling synchronous (as the providers expect)
+                # while the hook still returns immediately without a decision.
+                handler["timeout"] = 5
+            else:
+                handler.update({"async": True, "timeout": 5})
+            entry = {"hooks": [handler]}
+            if agent == "claude" and event in TOOL_EVENTS:
+                entry["matcher"] = "*"
+            hooks.setdefault(event, []).append(entry)
+        return settings
+
+    edit_config(path, transform)
     return path
 
 
 def remove_hooks(path):
     if not os.path.exists(path):
         return
-    settings = load(path)
-    if not has_ours(settings):
-        return
-    strip(settings)
-    save(path, settings)
+    edit_config(path, lambda settings: strip(settings) if has_ours(settings) else settings)
 
 
 def opencode_is_ours(target):

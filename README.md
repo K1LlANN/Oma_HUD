@@ -93,8 +93,10 @@ OpenCode; re-run any time to refresh or connect more):
 Hooks point at the plugin's `bin/oma-hud-agent-hook` and the OpenCode bridge
 is symlinked into `~/.config/opencode/plugins/oma-hud-agent.js`, so later
 plugin updates apply automatically. Each provider config is backed up before a
-real change, and only Oma_HUD's own entries are added or removed. Check or
-disconnect with:
+real change, and only Oma_HUD's own hook handlers are added or removed —
+unrelated hooks in the same matcher group are preserved. Config updates check
+that the file still matches what was read and retry if it changed concurrently.
+Check or disconnect with:
 
 ```bash
 ~/.config/omarchy/plugins/bjorn.oma-hud/bin/oma-hud-agent-setup --status

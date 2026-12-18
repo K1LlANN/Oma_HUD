@@ -289,21 +289,23 @@ def edit_config(path, transform):
     """Apply transform without losing concurrent external config writes.
 
     A new candidate is swapped with the path atomically using
-    renameat2(RENAME_EXCHANGE). The displaced file is inspected: if someone
-    saved between preparing the candidate and the swap, their content is
-    transformed and another swap is attempted, carrying the concurrent edit
-    into the final result instead of overwriting it.
+    renameat2(RENAME_EXCHANGE). If the exchange displaced an external edit,
+    that edit is swapped straight back to the active path before any slower
+    work, so an interruption cannot leave stale settings active without the
+    displaced content still on disk. Only after the merged candidate is
+    installed is a backup of the replaced content written, and the displaced
+    copy is deleted only after that backup succeeds.
     """
     with directory_lock(path):
-        base_data, base_raw, base_mode = read_snapshot(path)
-        updated = transform(copy.deepcopy(base_data))
-        if updated == base_data:
-            return False
-        candidate_raw = serialize(updated)
-        candidate_mode = file_mode(base_mode)
-        expected_path_raw = base_raw
         for attempt in range(50):
-            if expected_path_raw is None:
+            base_data, base_raw, base_mode = read_snapshot(path)
+            updated = transform(copy.deepcopy(base_data))
+            if updated == base_data:
+                return False
+            candidate_raw = serialize(updated)
+            candidate_mode = file_mode(base_mode)
+
+            if base_raw is None:
                 tmp = make_temp(path, candidate_raw, candidate_mode)
                 moved = False
                 try:
@@ -321,78 +323,57 @@ def edit_config(path, transform):
                     if not moved:
                         remove_file(tmp)
                 # The config appeared concurrently; reload and transform it.
-                base_data, base_raw, base_mode = read_snapshot(path)
-                if base_raw is None:
-                    time.sleep(0.01 * min(attempt + 1, 5))
-                    continue
-                updated = transform(copy.deepcopy(base_data))
-                if updated == base_data:
-                    return False
-                candidate_raw = serialize(updated)
-                candidate_mode = file_mode(base_mode)
-                expected_path_raw = base_raw
+                time.sleep(0.01 * min(attempt + 1, 5))
                 continue
 
             tmp = make_temp(path, candidate_raw, candidate_mode)
             try:
-                try:
-                    rename_exchange(tmp, path)
-                except FileNotFoundError:
-                    remove_file(tmp)
-                    tmp = None
-                    base_data, base_raw, base_mode = read_snapshot(path)
-                    updated = transform(copy.deepcopy(base_data))
-                    if updated == base_data:
-                        return False
-                    candidate_raw = serialize(updated)
-                    candidate_mode = file_mode(base_mode)
-                    expected_path_raw = base_raw
-                    continue
-                except OSError as exc:
-                    raise SystemExit(
-                        f"oma-hud-agent-setup: cannot update {path}: {exc}"
-                    )
-
-                # The exchange succeeded: path has the candidate and tmp holds
-                # whatever was at path at that exact instant.
-                displaced_raw, displaced_mode = read_raw_file(tmp)
-                if displaced_raw == expected_path_raw:
-                    if base_raw is not None:
-                        write_backup(path, base_raw, base_mode)
-                    remove_file(tmp)
-                    tmp = None
-                    return True
-
-                # A concurrent edit was displaced. Fold it into the next
-                # candidate while remembering what we just put at path.
-                try:
-                    displaced_data = parse_snapshot(displaced_raw, path)
-                    new_candidate_raw = serialize(
-                        transform(copy.deepcopy(displaced_data))
-                    )
-                except BaseException:
-                    # Put unexpected/invalid displaced content back rather than
-                    # discard it if path still holds the candidate we swapped in.
-                    try:
-                        rename_exchange(tmp, path)
-                    except OSError:
-                        tmp = None  # leave the displaced file for recovery
-                    else:
-                        remove_file(tmp)
-                        tmp = None
-                    raise
-                previous_candidate = candidate_raw
-                base_data = displaced_data
-                base_raw = displaced_raw
-                base_mode = displaced_mode
-                candidate_raw = new_candidate_raw
-                candidate_mode = file_mode(base_mode)
-                expected_path_raw = previous_candidate
+                rename_exchange(tmp, path)
+            except FileNotFoundError:
                 remove_file(tmp)
-                tmp = None
-            finally:
-                if tmp is not None:
-                    remove_file(tmp)
+                time.sleep(0.01 * min(attempt + 1, 5))
+                continue
+            except OSError as exc:
+                remove_file(tmp)
+                raise SystemExit(f"oma-hud-agent-setup: cannot update {path}: {exc}")
+
+            # The exchange succeeded: path has the candidate and tmp holds
+            # whatever was at path at that exact instant. Never delete tmp
+            # until it has been restored or backed up.
+            displaced_raw, displaced_mode = read_raw_file(tmp)
+            if displaced_raw == base_raw:
+                # Merged candidate is active. Save the replaced content before
+                # deleting the displaced copy (tmp).
+                try:
+                    write_backup(path, base_raw, base_mode)
+                except BaseException:
+                    # Keep tmp on disk so the previous content is recoverable.
+                    raise
+                remove_file(tmp)
+                return True
+
+            # A concurrent edit was displaced. Put it straight back on the
+            # active path before computing anything, so interruption leaves
+            # the external config active rather than our stale candidate.
+            try:
+                rename_exchange(tmp, path)
+            except OSError as exc:
+                # tmp still holds the displaced edit; leave it for recovery.
+                raise SystemExit(
+                    f"oma-hud-agent-setup: cannot restore concurrent config edit for {path}: {exc}"
+                )
+
+            # tmp now holds the candidate, or a still newer external edit that
+            # arrived while the candidate was briefly live.
+            restored_raw, restored_mode = read_raw_file(tmp)
+            if restored_raw != candidate_raw:
+                try:
+                    write_backup(path, restored_raw, restored_mode)
+                except BaseException:
+                    # Keep tmp on disk so this newer edit is recoverable.
+                    raise
+            remove_file(tmp)
+            time.sleep(0.01 * min(attempt + 1, 5))
 
         raise SystemExit(
             f"oma-hud-agent-setup: {path} changed repeatedly while updating; refusing to overwrite it"

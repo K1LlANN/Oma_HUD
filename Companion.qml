@@ -177,6 +177,20 @@ Item {
   property bool dragging: false
   property int dragX: 0
   property int dragY: 0
+  // Drag follows Hyprland's global pointer through its request socket.
+  // Surface-local MouseArea coordinates lag behind our own margin updates
+  // (the surface moves under the pointer), which fed back into the drag and
+  // made the HUD jump around erratically.
+  property bool pressTracking: false
+  property bool pressMoved: false
+  property real pressGlobalX: 0
+  property real pressGlobalY: 0
+  property int pressMarginX: 0
+  property int pressMarginY: 0
+  property bool dragCursorInFlight: false
+  property string dragCursorBuffer: ""
+  readonly property string hyprRequestSocket: (Quickshell.env("XDG_RUNTIME_DIR") || "/run/user/1000")
+    + "/hypr/" + (Quickshell.env("HYPRLAND_INSTANCE_SIGNATURE") || "") + "/.socket.sock"
   // Temporary centered position while the focused workspace is empty; cfgX /
   // cfgY stay untouched so leaving the empty workspace restores the old spot.
   property bool centered: false
@@ -1411,6 +1425,49 @@ Item {
     }
   }
 
+  function requestDragCursor() {
+    if (!root.pressTracking) return
+    if (root.dragCursorInFlight || dragCursorSocket.connected) return
+    root.dragCursorBuffer = ""
+    root.dragCursorInFlight = true
+    dragCursorSocket.connected = true
+  }
+
+  function applyDragCursor(px, py) {
+    if (!root.pressTracking) return
+    root.cursorX = px
+    root.cursorY = py
+    var dx = px - root.pressGlobalX
+    var dy = py - root.pressGlobalY
+    if (!root.pressMoved) {
+      if (Math.abs(dx) + Math.abs(dy) < 4) return
+      root.pressMoved = true
+      root.moveTo(root.pressMarginX + dx, root.pressMarginY + dy)
+      return
+    }
+    root.dragX = root.monitorX + Math.round(root.clampValue(root.pressMarginX + dx, 0, root.maxMarginX))
+    root.dragY = root.monitorY + Math.round(root.clampValue(root.pressMarginY + dy, 0, root.maxMarginY))
+  }
+
+  function beginPress(mouseX, mouseY) {
+    root.pressTracking = true
+    root.pressMoved = false
+    root.pressGlobalX = root.windowX + mouseX
+    root.pressGlobalY = root.windowY + mouseY
+    root.pressMarginX = root.marginX
+    root.pressMarginY = root.marginY
+    root.dragCursorBuffer = ""
+    root.requestDragCursor()
+  }
+
+  function endPress() {
+    root.pressTracking = false
+    root.pressMoved = false
+    root.dragCursorBuffer = ""
+    root.dragCursorInFlight = false
+    if (dragCursorSocket.connected) dragCursorSocket.connected = false
+  }
+
   Process {
     id: cursorProc
     command: ["hyprctl", "cursorpos", "-j"]
@@ -1438,6 +1495,50 @@ Item {
     repeat: true
     running: root.polling
     onTriggered: root.requestCursor()
+  }
+
+  // Global pointer stream while a click/drag is in progress. Hyprland closes
+  // its request socket after each reply, so each poll is a tiny connect/query.
+  Socket {
+    id: dragCursorSocket
+    path: root.hyprRequestSocket
+    parser: SplitParser {
+      onRead: function(line) {
+        root.dragCursorBuffer += String(line) + "\n"
+        if (String(line).trim() !== "}") return
+        var parsed = null
+        try {
+          parsed = JSON.parse(root.dragCursorBuffer)
+        } catch (error) {
+          parsed = null
+        }
+        root.dragCursorBuffer = ""
+        root.dragCursorInFlight = false
+        dragCursorSocket.connected = false
+        if (!parsed || typeof parsed !== "object") return
+        var px = Number(parsed.x)
+        var py = Number(parsed.y)
+        if (!isFinite(px) || !isFinite(py)) return
+        root.applyDragCursor(px, py)
+      }
+    }
+    onConnectionStateChanged: {
+      if (connected) {
+        root.dragCursorBuffer = ""
+        write("j/cursorpos")
+        flush()
+      } else {
+        root.dragCursorInFlight = false
+      }
+    }
+  }
+
+  Timer {
+    id: dragCursorTimer
+    interval: 8
+    repeat: true
+    running: root.pressTracking && !root.dragCursorInFlight
+    onTriggered: root.requestDragCursor()
   }
 
   Timer {
@@ -1471,14 +1572,14 @@ Item {
 
   function moveTo(marginLeft, marginTop) {
     root.cancelGeometryFade()
-    root.dragging = true
+    root.animSize = root.effectiveSize
+    root.animInit = true
     root.dragX = root.monitorX + Math.round(root.clampValue(marginLeft, 0, root.maxMarginX))
     root.dragY = root.monitorY + Math.round(root.clampValue(marginTop, 0, root.maxMarginY))
     // Dragging takes over from any transition immediately.
     root.animX = root.dragX
     root.animY = root.dragY
-    root.animSize = root.effectiveSize
-    root.animInit = true
+    root.dragging = true
   }
 
   function finishDrag() {
@@ -1954,46 +2055,29 @@ Item {
           cursorShape: root.dragging ? Qt.ClosedHandCursor : Qt.OpenHandCursor
 
           property bool pressActive: false
-          property bool pressMoved: false
-          property real pressGlobalX: 0
-          property real pressGlobalY: 0
-          property int pressMarginX: 0
-          property int pressMarginY: 0
 
           onEntered: if (!root.topLayer && !root.dragging) root.playSound("hover")
 
           onPressed: function(mouse) {
             pointer.pressActive = true
-            pointer.pressMoved = false
             root.playSound("click")
-            pointer.pressGlobalX = root.windowX + mouse.x
-            pointer.pressGlobalY = root.windowY + mouse.y
-            pointer.pressMarginX = root.marginX
-            pointer.pressMarginY = root.marginY
-          }
-
-          // The surface moves under the pointer while dragging, so the global
-          // position is composed from where the window is now plus the local
-          // offset, never from a local delta alone.
-          onPositionChanged: function(mouse) {
-            if (!pointer.pressActive) return
-            var dx = (root.windowX + mouse.x) - pointer.pressGlobalX
-            var dy = (root.windowY + mouse.y) - pointer.pressGlobalY
-            if (!pointer.pressMoved && Math.abs(dx) + Math.abs(dy) < 4) return
-            pointer.pressMoved = true
-            root.moveTo(pointer.pressMarginX + dx, pointer.pressMarginY + dy)
+            // Local coords are accurate here because the surface has not moved
+            // yet; all later drag motion comes from Hyprland's global pointer.
+            root.beginPress(mouse.x, mouse.y)
           }
 
           onReleased: {
             if (!pointer.pressActive) return
             pointer.pressActive = false
-            if (pointer.pressMoved) root.finishDrag()
+            var moved = root.pressMoved
+            root.endPress()
+            if (moved) root.finishDrag()
             else root.toggleAssembled()
           }
 
           onCanceled: {
             pointer.pressActive = false
-            pointer.pressMoved = false
+            root.endPress()
             root.cancelDrag()
           }
         }
